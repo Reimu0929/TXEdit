@@ -1,0 +1,7 @@
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        g++ make pkg-config libsdl2-dev libglib2.0-dev libxkbcommon-dev libdrm-dev \
+        libncurses-dev libpcre2-dev libfreetype-dev libcurl4-openssl-dev libjson-c-dev \
+    && rm -rf /var/lib/apt/lists/*
