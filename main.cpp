@@ -121,7 +121,7 @@ private:
     void render_browser(int y, int bottom);
     void key(const SDL_KeyboardEvent& event, const std::string& console_text = {});
     void edit_key(const SDL_KeyboardEvent& event, const std::string& typed);
-    void browser_key(SDL_Keycode key);
+    void browser_key(const SDL_Keysym& key);
     void insert(const std::string& text);
     void prompt(std::string label, std::function<void(std::string)> handler,
                 std::string initial = {});
@@ -141,6 +141,7 @@ private:
     void sleep_changed(bool sleeping);
     void prepare_sleep();
     void browse(const fs::path& directory);
+    fs::path working_directory() const;
     int editor_width() const;
     int margin() const { return options_.terminal ? 1 : 14; }
 #ifdef TXEDIT_AI
@@ -252,8 +253,9 @@ void App::render() {
     const auto height = screen.line_height();
     const auto width = screen.width();
     screen.rectangle(0, 0, width, height, panel);
-    const auto title = browser_ ? (show_recent_ ? "Recent documents" : directory_.string()) :
-        (path_.empty() ? "Untitled" : path_.filename().string()) + (dirty() ? " *" : "");
+    const auto folder = working_directory().string();
+    const auto title = browser_ ? (show_recent_ ? "Recent documents | " + folder : folder) :
+        (path_.empty() ? "Untitled" : path_.filename().string()) + (dirty() ? " *" : "") + " | " + folder;
     if (options_.rgb565 || ime_) {
         const auto* indicator = ime_ ? ime_->input_indicator() : "A";
         const auto badge_x = width - margin() - screen.measure(indicator);
@@ -268,6 +270,7 @@ void App::render() {
     const auto status_y = screen.height() - 3 * height;
     if (browser_) {
         render_browser(height, status_y);
+        screen.text(margin(), status_y, "F5 Rename  F6 Copy  F7 Move  F9 Dir  F10 Recent  Del", muted);
     } else {
         update_view();
         const SDL_Rect editor{0, height, editor_width(), status_y - height};
@@ -342,7 +345,7 @@ void App::render() {
     screen.rectangle(0, status_y + height, width, height * 2, panel);
     screen.text(margin(), status_y + height, banner, accent);
     screen.text(margin(), status_y + 2 * height, browser_
-        ? "Enter Open  F3 New  F4 Sort  F5 Rename  F6 Copy  F7 Move  F9 Dir  F10 Recent  Del"
+        ? "Enter Open  Ctrl+S Save  F8 Save as  F3 New  F4 Sort"
         : options_.terminal ? "F1 Help  F2 Files  F3 Save  F4 Save as  F5 Find  F6 Replace  F12 Exit"
         : "F1 Help  F2 Files  F3 Save  F5 Find  F6 Replace  F7 Font  F8 AI  F11 VT  F12 Exit", muted);
     if (options_.terminal && on_prompt_)
@@ -517,7 +520,9 @@ void App::save(const fs::path& path) {
         return;
     }
     if (path.empty()) {
-        prompt("Save as: ", [this](const std::string& value) { if (!value.empty()) save(value); });
+        prompt("Save as: ", [this, folder = working_directory()](const std::string& value) {
+            if (!value.empty()) save(folder / fs::path(value));
+        });
         return;
     }
     if (!is_document(path)) throw std::runtime_error("Expected .txt or .md");
@@ -555,6 +560,16 @@ void App::complete_save() {
             path_ = result.snapshot.path;
             version_ = *result.version;
             document_.mark_saved(result.snapshot.generation);
+            if (browser_ && !show_recent_ && directory_ == path_.parent_path()) {
+                try {
+                    browse(directory_);
+                    const auto saved = std::find_if(entries_.begin(), entries_.end(),
+                        [this](const auto& entry) { return entry.path() == path_; });
+                    if (saved != entries_.end()) selected_ = saved - entries_.begin();
+                } catch (const fs::filesystem_error& error) {
+                    std::cerr << "Unable to refresh document list: " << error.what() << '\n';
+                }
+            }
             if (result.snapshot.generation == document_.generation()) {
                 restored_ = false;
                 try {
@@ -627,7 +642,7 @@ void App::edit_key(const SDL_KeyboardEvent& event, const std::string& typed) {
                (options_.terminal && symbol == SDLK_F4)) {
         save((ctrl && shift) || symbol == SDLK_F4 ? fs::path{} : path_);
     } else if (symbol == SDLK_F2) {
-        browse(directory_.empty() ? (path_.empty() ? fs::current_path() : path_.parent_path()) : directory_);
+        browse(directory_.empty() ? working_directory() : directory_);
     } else if (symbol == SDLK_F1) {
         show_message("Ctrl+S Save  Ctrl+Shift+S Save as  Ctrl+C/X/V  Ctrl+Z/Y  Ctrl+G Next");
     } else if (symbol == SDLK_F7 && !options_.terminal) {
@@ -742,6 +757,12 @@ void App::edit_key(const SDL_KeyboardEvent& event, const std::string& typed) {
     }
 }
 
+fs::path App::working_directory() const {
+    if (!browser_ && !path_.empty()) return path_.parent_path();
+    if (!directory_.empty()) return directory_;
+    return fs::current_path();
+}
+
 void App::browse(const fs::path& directory) {
     auto absolute = fs::canonical(directory);
     std::vector<fs::directory_entry> children;
@@ -822,9 +843,13 @@ void App::render_browser(int y, int bottom) {
     }
 }
 
-void App::browser_key(SDL_Keycode key) {
+void App::browser_key(const SDL_Keysym& keysym) {
+    const auto key = keysym.sym;
+    const bool save_shortcut = key == SDLK_s && (keysym.mod & KMOD_CTRL);
     if (key == SDLK_ESCAPE || key == SDLK_F2) {
         browser_ = false;
+    } else if (key == SDLK_F8 || save_shortcut) {
+        save(key == SDLK_F8 || (keysym.mod & KMOD_SHIFT) ? fs::path{} : path_);
     } else if (key == SDLK_F3) {
         leave_document([this] { open_document({}); });
     } else if (key == SDLK_F4 || key == SDLK_F10) {
@@ -962,7 +987,7 @@ void App::key(const SDL_KeyboardEvent& event, const std::string& console_text) {
         }
         return;
     }
-    if (browser_) browser_key(symbol);
+    if (browser_) browser_key(event.keysym);
     else edit_key(event, typed);
     keep_cursor_visible_ = true;
 }
