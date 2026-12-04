@@ -6,6 +6,8 @@ UTF-8の `.txt`／`.md` の編集、検索・置換、文書管理、自動復�
 
 ## はじめに
 
+Debian 12 i386向けの配布パッケージは、バージョンタグをプッシュすると [GitHub Releases](https://github.com/Reimu0929/TXEdit/releases) に公開されます。インストール手順は [利用ガイド](USAGE.md#debパッケージでインストール) を参照してください。
+
 Dockerのある開発機で、Debian 12 i386向けのAI有効版をビルドできます。
 
 ```sh

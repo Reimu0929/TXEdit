@@ -5,12 +5,17 @@
 #include <curl/curl.h>
 #include <json-c/json.h>
 #include <algorithm>
-#include <chrono>
+#include <cerrno>
+#include <fcntl.h>
+#include <glib.h>
 #include <cstdlib>
 #include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <sys/file.h>
+#include <system_error>
+#include <unistd.h>
 
 namespace {
 using Json = std::unique_ptr<json_object, decltype(&json_object_put)>;
@@ -36,6 +41,110 @@ json_object* message(const ChatMessage& entry) {
     json_object_object_add(item, "role", json_object_new_string(entry.role.c_str()));
     json_object_object_add(item, "content", json_object_new_string_len(entry.text.data(), entry.text.size()));
     return item;
+}
+
+struct Conversation {
+    std::string name;
+    std::string model;
+    std::vector<ChatMessage> messages;
+};
+
+bool valid_label(std::string_view label) {
+    return !label.empty() && valid_text(label) &&
+           label.find_first_not_of(' ') != std::string_view::npos &&
+           std::none_of(label.begin(), label.end(), [](unsigned char c) { return c < 32 || c == 127; });
+}
+
+void check_name(const std::string& name) {
+    if (name.size() > 256 || !valid_label(name))
+        throw std::runtime_error("Enter a chat name (up to 256 UTF-8 bytes)");
+}
+
+fs::path chat_directory() {
+    const auto* home = std::getenv("HOME");
+    if (!home || !*home) throw std::runtime_error("Set HOME to use chat history");
+    const auto directory = fs::path(home) / ".TXEdit";
+    if (mkdir(directory.c_str(), 0700) < 0 && errno != EEXIST)
+        throw std::system_error(errno, std::generic_category(), "Create .TXEdit");
+    if (!fs::is_directory(fs::symlink_status(directory)))
+        throw std::runtime_error("Expected .TXEdit to be a directory");
+    return directory;
+}
+
+Json read_chat(const fs::path& path) {
+    const auto bytes = read_text(path);
+    Json root(json_tokener_parse(bytes.c_str()), json_object_put);
+    if (!field(root.get(), "messages", json_type_array))
+        throw std::runtime_error("Invalid chat history");
+    return root;
+}
+
+Conversation read_conversation(json_object* root) {
+    Conversation value{string_field(root, "name"), string_field(root, "model"), {}};
+    auto* array = field(root, "messages", json_type_array);
+    for (size_t i = 0; i < json_object_array_length(array); ++i) {
+        auto* item = json_object_array_get_idx(array, i);
+        auto role = string_field(item, "role");
+        auto text = string_field(item, "content");
+        if ((role != "user" && role != "assistant") || !valid_text(text))
+            throw std::runtime_error("Invalid chat message");
+        value.messages.push_back({std::move(role), std::move(text)});
+    }
+    return value;
+}
+
+FileVersion save_chat(const fs::path& path, const FileVersion& expected, const std::string& name,
+                      const std::string& model, const std::vector<ChatMessage>& messages) {
+    Json root(json_object_new_object(), json_object_put);
+    json_object_object_add(root.get(), "name", json_object_new_string(name.c_str()));
+    json_object_object_add(root.get(), "model", json_object_new_string(model.c_str()));
+    auto* array = json_object_new_array();
+    for (const auto& entry : messages) json_object_array_add(array, message(entry));
+    json_object_object_add(root.get(), "messages", array);
+    std::string data = json_object_to_json_string_ext(root.get(), JSON_C_TO_STRING_PLAIN);
+    if (data.size() > document_limit) throw std::runtime_error("Chat history exceeds the file size limit");
+    struct Lock {
+        int fd;
+        ~Lock() { if (fd >= 0) close(fd); }
+    } lock{open((path.parent_path() / ".chat.lock").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    if (lock.fd < 0 || flock(lock.fd, LOCK_EX) < 0)
+        throw std::runtime_error("Cannot lock chat history");
+    return save_document({path, std::move(data), 0, 0, 0, 0, 0, expected});
+}
+
+bool is_chat_file(const fs::directory_entry& entry) {
+    return entry.path().filename().string().rfind("chat-", 0) == 0 &&
+           entry.path().extension() == ".json" && fs::is_regular_file(entry.symlink_status());
+}
+
+void import_chats(const fs::path& source, const fs::path& directory, const std::string& default_model) {
+    if (!fs::is_directory(source)) return;
+    for (const auto& entry : fs::directory_iterator(source)) {
+        if (!is_chat_file(entry) && !(entry.path().filename() == "chat.json" &&
+                                      fs::is_regular_file(entry.symlink_status()))) continue;
+        const auto path = fs::absolute(entry.path()).lexically_normal();
+        const std::unique_ptr<gchar, decltype(&g_free)> id(
+            g_compute_checksum_for_string(G_CHECKSUM_SHA256, path.c_str(), -1), g_free);
+        const auto target = directory / ("chat-import-" + std::string(id.get()) + ".json");
+        if (file_version(target).exists) continue;
+        Conversation value;
+        try {
+            const auto root = read_chat(path);
+            value = read_conversation(root.get());
+        } catch (const std::exception& error) {
+            g_warning("Cannot import %s: %s", path.c_str(), error.what());
+            continue;
+        }
+        if (!valid_label(value.model)) value.model = default_model;
+        if (!valid_label(value.name) || value.name.size() > 256)
+            value.name = entry.path().filename() == "chat.json" ? "Imported chat" :
+                "Imported " + entry.path().stem().string();
+        try {
+            save_chat(target, {}, value.name, value.model, value.messages);
+        } catch (const std::exception&) {
+            if (!file_version(target).exists) throw;
+        }
+    }
 }
 
 struct EventStream {
@@ -89,20 +198,70 @@ struct EventStream {
 };
 }
 
-Chat::Chat(ChatSettings settings, std::filesystem::path history)
-    : settings_(std::move(settings)), history_(std::move(history)) {
+std::vector<ChatEntry> list_chats(const fs::path& legacy_dir, const std::string& default_model) {
+    const auto directory = chat_directory();
+    import_chats(legacy_dir, directory, default_model);
+    std::vector<ChatEntry> list;
+    for (const auto& entry : fs::directory_iterator(directory)) {
+        if (!is_chat_file(entry)) continue;
+        try {
+            const auto root = read_chat(entry.path());
+            ChatEntry item{entry.path(), string_field(root.get(), "name"), string_field(root.get(), "model")};
+            check_name(item.name);
+            if (!valid_label(item.model)) throw std::runtime_error("Invalid model");
+            list.push_back(std::move(item));
+        } catch (const std::exception& error) {
+            g_warning("Cannot list %s: %s", entry.path().c_str(), error.what());
+        }
+    }
+    std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
+        return a.name == b.name ? a.path < b.path : a.name < b.name;
+    });
+    return list;
+}
+
+fs::path new_chat_path() {
+    const std::unique_ptr<gchar, decltype(&g_free)> id(g_uuid_string_random(), g_free);
+    return chat_directory() / ("chat-" + std::string(id.get()) + ".json");
+}
+
+void rename_chat(const fs::path& path, const std::string& name) {
+    check_name(name);
+    const auto version = file_version(path);
+    const auto root = read_chat(path);
+    const auto value = read_conversation(root.get());
+    save_chat(path, version, name, value.model, value.messages);
+}
+
+Chat::Chat(ChatSettings settings, fs::path history, const std::string& new_name)
+    : settings_(std::move(settings)), history_(std::move(history)), version_(file_version(history_)) {
     static const struct CurlRuntime {
         CURLcode status = curl_global_init(CURL_GLOBAL_DEFAULT);
         ~CurlRuntime() { if (status == CURLE_OK) curl_global_cleanup(); }
     } runtime;
     if (runtime.status != CURLE_OK) throw std::runtime_error("Cannot initialize libcurl");
     while (!settings_.base_url.empty() && settings_.base_url.back() == '/') settings_.base_url.pop_back();
-    if ((settings_.base_url.rfind("https://", 0) != 0 &&
-         settings_.base_url.rfind("http://", 0) != 0) ||
-        settings_.base_url.find_first_of("\r\n?#") != std::string::npos ||
-        settings_.model.empty())
-        throw std::runtime_error("Set a valid chat base URL and model");
-    if (file_version(history_).exists) load(history_);
+    if ((settings_.base_url.rfind("https://", 0) != 0 && settings_.base_url.rfind("http://", 0) != 0) ||
+        settings_.base_url.find_first_of("\r\n?#") != std::string::npos)
+        throw std::runtime_error("Set a valid chat base URL");
+    if (!new_name.empty()) {
+        if (version_.exists) throw std::runtime_error("Chat already exists");
+        check_name(new_name);
+        if (!valid_label(settings_.model)) throw std::runtime_error("Set a valid chat model");
+        name_ = new_name;
+        persist();
+        status_ = "New chat";
+    } else {
+        const auto root = read_chat(history_);
+        auto value = read_conversation(root.get());
+        check_name(value.name);
+        if (!valid_label(value.model)) throw std::runtime_error("Invalid chat model");
+        name_ = std::move(value.name);
+        settings_.model = std::move(value.model);
+        messages_ = std::move(value.messages);
+        if (!messages_.empty() && messages_.back().role == "assistant") answer_ = messages_.back().text;
+        status_ = "Resumed";
+    }
 }
 
 Chat::~Chat() {
@@ -112,11 +271,7 @@ Chat::~Chat() {
 
 void Chat::send(std::string user) {
     if (busy() || user.empty()) return;
-    if (!loaded_.empty() && loaded_ != history_ && file_version(history_).exists) {
-        const auto archive = history_.parent_path() / ("chat-" + std::to_string(
-            std::chrono::system_clock::now().time_since_epoch().count()) + ".json");
-        save_document({archive, read_text(history_), 0, 0, 0, 0, 0, {}});
-    }
+    flush();
     std::vector<ChatMessage> request = messages_;
     request.push_back({"user", std::move(user)});
     size_t bytes = 0;
@@ -144,7 +299,6 @@ void Chat::send(std::string user) {
         messages_.resize(preceding);
         throw;
     }
-    ++requests_;
     status_ = "Generating...  Esc cancels";
 }
 
@@ -163,84 +317,46 @@ bool Chat::poll() {
         status_ = cancelled_ ? "Cancelled" : failure_;
     } else {
         messages_.push_back({"assistant", answer_});
+        unsaved_ = true;
         status_ = "Received";
     }
     try {
-        persist();
+        flush();
     } catch (const std::exception& error) {
         status_ += std::string(" / history: ") + error.what();
     }
     return true;
 }
 
-void Chat::new_chat() {
-    if (busy()) return;
-    if (file_version(history_).exists) {
-        const auto ticks = std::chrono::system_clock::now().time_since_epoch().count();
-        const auto archive = history_.parent_path() / ("chat-" + std::to_string(ticks) + ".json");
-        auto text = read_text(history_);
-        save_document({archive, std::move(text), 0, 0, 0, 0, 0, {}});
-        std::filesystem::remove(history_);
+std::string Chat::transcript() const {
+    std::string text;
+    for (const auto& message : messages_) {
+        if (!text.empty()) text += "\n\n";
+        text += message.role == "user" ? "You:\n" : "AI:\n";
+        text += message.text;
     }
-    messages_.clear();
-    loaded_.clear();
-    answer_.clear();
-    status_ = "New chat";
+    if (busy()) {
+        auto pending = answer();
+        if (!pending.empty()) text += "\n\nAI:\n" + pending;
+    }
+    return text;
 }
 
-void Chat::reopen() {
-    if (busy()) return;
-    std::vector<std::filesystem::path> files;
-    for (const auto& entry : std::filesystem::directory_iterator(history_.parent_path())) {
-        const auto name = entry.path().filename().string();
-        if (name.rfind("chat-", 0) == 0 && entry.path().extension() == ".json" &&
-            std::filesystem::is_regular_file(entry.symlink_status()))
-            files.push_back(entry.path());
-    }
-    std::sort(files.rbegin(), files.rend());
-    if (file_version(history_).exists) files.insert(files.begin(), history_);
-    if (files.empty()) {
-        status_ = "No saved chats";
-        return;
-    }
-    const auto current = std::find(files.begin(), files.end(), loaded_);
-    const auto next = current == files.end() || std::next(current) == files.end()
-        ? files.begin() : std::next(current);
-    load(*next);
-    status_ = "Saved chat " + std::to_string(next - files.begin() + 1) +
-              "/" + std::to_string(files.size());
+void Chat::rename(const std::string& name) {
+    if (busy()) throw std::runtime_error("Wait for the chat to finish");
+    check_name(name);
+    version_ = save_chat(history_, version_, name, settings_.model, messages_);
+    name_ = name;
+    unsaved_ = false;
 }
 
-void Chat::load(const std::filesystem::path& path) {
-    auto bytes = read_text(path);
-    Json root(json_tokener_parse(bytes.c_str()), json_object_put);
-    auto* array = field(root.get(), "messages", json_type_array);
-    if (!array) throw std::runtime_error("Invalid chat history");
-    if (auto* count = field(root.get(), "requests", json_type_int))
-        requests_ = std::max(requests_, static_cast<unsigned>(json_object_get_int(count)));
-    std::vector<ChatMessage> loaded;
-    for (size_t i = 0; i < json_object_array_length(array); ++i) {
-        auto* item = json_object_array_get_idx(array, i);
-        auto role = string_field(item, "role");
-        auto text = string_field(item, "content");
-        if ((role != "user" && role != "assistant") || !valid_text(text))
-            throw std::runtime_error("Invalid chat message");
-        loaded.push_back({std::move(role), std::move(text)});
-    }
-    loaded_ = path;
-    messages_ = std::move(loaded);
-    answer_ = !messages_.empty() && messages_.back().role == "assistant" ? messages_.back().text : "";
+void Chat::flush() {
+    if (unsaved_ && !busy()) persist();
 }
 
 void Chat::persist() {
-    Json root(json_object_new_object(), json_object_put);
-    auto* array = json_object_new_array();
-    for (const auto& entry : messages_) json_object_array_add(array, message(entry));
-    json_object_object_add(root.get(), "messages", array);
-    json_object_object_add(root.get(), "requests", json_object_new_int64(requests_));
-    save_document({history_, json_object_to_json_string_ext(root.get(), JSON_C_TO_STRING_PLAIN),
-                   0, 0, 0, 0, 0, file_version(history_)});
-    loaded_ = history_;
+    version_ = save_chat(history_, version_, name_, settings_.model, messages_);
+    unsaved_ = false;
 }
 
 void Chat::run(std::vector<ChatMessage> request) {

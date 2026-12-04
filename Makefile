@@ -27,7 +27,7 @@ ifeq ($(ARCH),i686)
 CXXFLAGS += -march=i686 -mtune=pentium-m
 endif
 
-OBJECTS = $(addprefix $(BUILD)/,main.o display.o terminal.o console_keyboard.o scanout.o ime.o fcitx.o setup.o sleep.o document.o storage.o) $(CHAT_OBJECT)
+OBJECTS = $(addprefix $(BUILD)/,main.o display.o terminal.o console_keyboard.o scanout.o ime.o fcitx.o config.o config_tui.o setup.o sleep.o document.o storage.o) $(CHAT_OBJECT)
 
 .PHONY: all clean test check-deps
 all: $(BUILD)/txedit

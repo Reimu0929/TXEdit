@@ -1,3 +1,4 @@
+#include "config.hpp"
 #include "display.hpp"
 #include "document.hpp"
 #include "fcitx.hpp"
@@ -48,9 +49,14 @@ struct Options {
     bool jis = false;
     bool console_jis = true;
     int pixels = 24;
+    bool has_font_size = false;
+    Bindings bindings;
+#ifdef TXEDIT_AI
+    std::optional<ChatSettings> chat;
+#endif
     int sysctrl_vt = 0;
     fs::path path;
-    std::string font = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+    std::string font = default_font;
 };
 
 struct SaveResult {
@@ -98,12 +104,39 @@ std::string key_text(const SDL_Keysym& key, bool jis) {
     return std::string(1, code);
 }
 
-fs::path state_directory() {
-    if (const auto* state = std::getenv("XDG_STATE_HOME"); state && *state)
-        return fs::path(state) / "txedit";
-    if (const auto* home = std::getenv("HOME"); home && *home)
-        return fs::path(home) / ".local/state/txedit";
-    throw std::runtime_error("Set XDG_STATE_HOME or HOME");
+void load_config(Options& options) {
+    try {
+        Config config;
+        const auto get = [&](const char* group, const char* key) {
+            return config.get(group, key).value_or("");
+        };
+        if (const auto size = setting_integer(get("view", "font_size"), 16, 40)) {
+            options.pixels = *size;
+            options.has_font_size = true;
+        }
+        if (const auto path = get("view", "font_path"); !path.empty()) options.font = path;
+        options.ime = get("input", "ime") != "false";
+        const auto layout = get("input", "layout");
+        if (layout == "jis" || layout == "us") options.jis = options.console_jis = layout == "jis";
+        options.sysctrl_vt = setting_integer(get("input", "sysctrl_vt"), 0, 12).value_or(0);
+#ifdef TXEDIT_AI
+        if (get("ai", "enabled") == "true") {
+            auto& settings = options.chat.emplace();
+            settings.base_url = get("ai", "base_url");
+            settings.model = get("ai", "model");
+            settings.system = get("ai", "system_prompt");
+            const auto key_name = get("ai", "api_key_env");
+            if (!key_name.empty()) settings.key_env = key_name;
+            if (const auto timeout = setting_integer(get("ai", "timeout"), 1, std::numeric_limits<int>::max()))
+                settings.timeout = std::min(*timeout, 600);
+        }
+#endif
+        Bindings bindings(&config);
+        if (const auto error = bindings.conflict(); !error.empty()) throw std::runtime_error(error);
+        options.bindings = std::move(bindings);
+    } catch (const std::exception& error) {
+        std::cerr << "TXEdit settings: " << error.what() << '\n';
+    }
 }
 
 bool is_document(const fs::path& path) {
@@ -143,16 +176,45 @@ private:
     void browse(const fs::path& directory);
     fs::path working_directory() const;
     int editor_width() const;
+    bool terminal_input() const;
+    std::string key_label(Command command, bool all = false) const;
+    std::string key_hints(std::initializer_list<Command> items, bool all = false) const;
     int margin() const { return options_.terminal ? 1 : 14; }
 #ifdef TXEDIT_AI
-    void toggle_chat();
+    void open_chat_picker(const fs::path& selected = {});
+    void render_chat_picker(int y, int bottom);
+    void chat_picker_key(const SDL_Keysym& key);
+    void open_chat(const fs::path& path, const std::string& name = {});
+    void prompt_new_chat();
     void render_chat(int y, int bottom);
     bool chat_key(SDL_Keycode symbol, bool ctrl, bool shift);
+    bool chat_focus_key(const SDL_KeyboardEvent& event);
+    void reset_chat_view();
+    void update_chat_layout();
+    size_t chat_row_at(size_t position) const;
+    size_t chat_page_rows() const;
+    void scroll_chat(int rows);
+    void move_chat_cursor(SDL_Keycode key, bool select);
+    struct ChatRow { size_t begin; size_t end; };
     std::unique_ptr<Chat> chat_;
+    std::vector<ChatEntry> chat_entries_;
+    size_t chat_selected_ = 0;
+    size_t chat_list_top_ = 0;
+    bool chat_picker_ = false;
     bool chat_visible_ = false;
+    bool chat_focused_ = false;
+    bool chat_marking_ = false;
+    bool chat_follow_ = true;
     bool review_attachment_ = false;
     std::string attachment_;
+    std::string chat_text_;
+    std::vector<ChatRow> chat_rows_;
+    bool chat_text_changed_ = true;
+    int chat_layout_width_ = 0;
+    int chat_layout_height_ = 0;
     size_t chat_top_ = 0;
+    size_t chat_cursor_ = 0;
+    size_t chat_anchor_ = 0;
 #endif
     size_t line_for(size_t position) const;
     std::string line(size_t index) const;
@@ -166,6 +228,7 @@ private:
     FileVersion version_;
     unsigned long long id_ = 1;
     bool restored_ = false;
+    std::optional<int> previous_font_size_;
     size_t top_ = 0;
     int horizontal_ = 0;
     std::unique_ptr<EditorDisplay> display_;
@@ -210,6 +273,26 @@ private:
     bool dirty() const { return restored_ || document_.dirty(); }
 };
 
+bool App::terminal_input() const {
+    return options_.terminal || (options_.rgb565 && display_ && !display_->physical_keys());
+}
+
+std::string App::key_label(Command command, bool all) const {
+    return options_.bindings.label(command, options_.terminal, terminal_input(), all);
+}
+
+std::string App::key_hints(std::initializer_list<Command> items, bool all) const {
+    std::string text;
+    for (auto command : items) {
+        auto key = key_label(command, all);
+        if (!key.empty()) {
+            if (!text.empty()) text += "  ";
+            text += key + " " + commands()[static_cast<size_t>(command)].label;
+        }
+    }
+    return text;
+}
+
 size_t App::line_for(size_t position) const {
     const auto& lines = document_.lines();
     return std::upper_bound(lines.begin(), lines.end(), position) - lines.begin() - 1;
@@ -228,7 +311,7 @@ size_t App::rows() const {
 
 int App::editor_width() const {
 #ifdef TXEDIT_AI
-    if (chat_visible_ && !browser_) return display_->width() * 3 / 5;
+    if (chat_visible_ && !browser_ && !chat_picker_) return display_->width() * 3 / 5;
 #endif
     return display_->width();
 }
@@ -245,6 +328,17 @@ void App::update_view() {
     const auto available = std::max(1, editor_width() - 2 * margin());
     const int padding = options_.terminal ? 1 : 4;
     if (x > horizontal_ + available - padding) horizontal_ = std::max(0, x - available + 2 * padding);
+    if (ime_ && !ime_->preedit.empty() && !on_prompt_) {
+        const int width = display_->measure(ime_->preedit);
+        if (width <= available - padding) {
+            horizontal_ = std::max(horizontal_, x + width - available + padding);
+        } else {
+            const auto cursor = ime_->preedit_cursor < 0 ? ime_->preedit.size() :
+                std::min(static_cast<size_t>(ime_->preedit_cursor), ime_->preedit.size());
+            const auto caret = x + display_->measure(std::string_view(ime_->preedit).substr(0, cursor));
+            horizontal_ = std::max(horizontal_, caret - available + padding);
+        }
+    }
 }
 
 void App::render() {
@@ -254,8 +348,11 @@ void App::render() {
     const auto width = screen.width();
     screen.rectangle(0, 0, width, height, panel);
     const auto folder = working_directory().string();
-    const auto title = browser_ ? (show_recent_ ? "Recent documents | " + folder : folder) :
+    auto title = browser_ ? (show_recent_ ? "Recent documents | " + folder : folder) :
         (path_.empty() ? "Untitled" : path_.filename().string()) + (dirty() ? " *" : "") + " | " + folder;
+#ifdef TXEDIT_AI
+    if (chat_picker_) title = "AI chats";
+#endif
     if (options_.rgb565 || ime_) {
         const auto* indicator = ime_ ? ime_->input_indicator() : "A";
         const auto badge_x = width - margin() - screen.measure(indicator);
@@ -268,6 +365,10 @@ void App::render() {
         screen.text(margin(), 0, title, ink);
     }
     const auto status_y = screen.height() - 3 * height;
+#ifdef TXEDIT_AI
+    if (chat_picker_) render_chat_picker(height, status_y);
+    else
+#endif
     if (browser_) {
         render_browser(height, status_y);
         screen.text(margin(), status_y, "F5 Rename  F6 Copy  F7 Move  F9 Dir  F10 Recent  Del", muted);
@@ -325,18 +426,23 @@ void App::render() {
     }
 
     if (ime_ && !ime_->candidates.empty() && !on_confirm_ && (!browser_ || on_prompt_)) {
-        const auto count = std::min<size_t>(ime_->candidates.size(), rows());
-        const int pane_width = editor_width();
-        const int top = status_y - static_cast<int>(count) * height;
-        const SDL_Rect popup{pane_width / 2, top, pane_width - pane_width / 2,
-                             static_cast<int>(count) * height};
+        const int caret_row = static_cast<int>(line_for(document_.cursor)) - static_cast<int>(top_) + 1;
+        const int caret_y = on_prompt_ ? status_y : std::clamp(caret_row * height, height, std::max(height, status_y));
+        const int above = std::max(0, (caret_y - height) / height);
+        const int below = std::max(0, (status_y - caret_y - height) / height);
+        const int total = static_cast<int>(ime_->candidates.size());
+        const bool place_below = below >= total || below > above;
+        const int count = std::min(total, place_below ? below : above);
+        const int first = std::clamp(ime_->selected - count + 1, 0, total - count);
+        const int top = place_below ? caret_y + height : caret_y - count * height;
+        const SDL_Rect popup{0, top, editor_width(), count * height};
         screen.clip(&popup);
         screen.rectangle(popup.x, popup.y, popup.w, popup.h, panel);
-        for (size_t i = 0; i < count; ++i) {
-            const int y = top + static_cast<int>(i) * height;
-            if (static_cast<int>(i) == ime_->selected)
+        for (int i = 0; i < count; ++i) {
+            const int y = top + i * height;
+            if (first + i == ime_->selected)
                 screen.rectangle(popup.x, y, popup.w, height, highlight);
-            screen.text(popup.x + margin(), y, ime_->candidates[i], ink);
+            screen.text(popup.x + margin(), y, ime_->candidates[first + i], ink);
         }
         screen.clip(nullptr);
     }
@@ -344,10 +450,16 @@ void App::render() {
                         on_confirm_ ? confirmation_message_ : message_;
     screen.rectangle(0, status_y + height, width, height * 2, panel);
     screen.text(margin(), status_y + height, banner, accent);
-    screen.text(margin(), status_y + 2 * height, browser_
-        ? "Enter Open  Ctrl+S Save  F8 Save as  F3 New  F4 Sort"
-        : options_.terminal ? "F1 Help  F2 Files  F3 Save  F4 Save as  F5 Find  F6 Replace  F12 Exit"
-        : "F1 Help  F2 Files  F3 Save  F5 Find  F6 Replace  F7 Font  F8 AI  F11 VT  F12 Exit", muted);
+    auto shortcuts = options_.terminal
+        ? key_hints({Command::Help, Command::Files, Command::Save, Command::SaveAs, Command::Find,
+                     Command::Replace, Command::Quit})
+        : key_hints({Command::Help, Command::Files, Command::Save, Command::Find, Command::Replace,
+                     Command::Font, Command::AI, Command::VT, Command::Quit});
+    if (browser_) shortcuts = "Enter Open  Ctrl+S Save  F8 Save as  F3 New  F4 Sort";
+#ifdef TXEDIT_AI
+    if (chat_picker_) shortcuts = "Enter Resume  F9 New  F2 Rename  Esc Back";
+#endif
+    screen.text(margin(), status_y + 2 * height, shortcuts, muted);
     if (options_.terminal && on_prompt_)
         screen.caret(std::min(width - 1, margin() + screen.measure(banner)), status_y + height);
     screen.present();
@@ -420,6 +532,7 @@ void App::open_document(const fs::path& path) {
 #ifdef TXEDIT_AI
     attachment_.clear();
     review_attachment_ = false;
+    reset_chat_view();
 #endif
     ++id_;
     top_ = 0;
@@ -457,8 +570,8 @@ void App::load_preferences() {
     std::unique_ptr<GKeyFile, decltype(&g_key_file_free)> values(g_key_file_new(), g_key_file_free);
     const auto path = recovery_.parent_path() / "state.ini";
     if (!g_key_file_load_from_file(values.get(), path.c_str(), G_KEY_FILE_NONE, nullptr)) return;
-    const auto font_size = g_key_file_get_integer(values.get(), "view", "font_size", nullptr);
-    if (font_size >= 16 && font_size <= 40) options_.pixels = font_size;
+    const int font_size = g_key_file_get_integer(values.get(), "view", "font_size", nullptr);
+    if (font_size >= 16 && font_size <= 40) previous_font_size_ = font_size;
     sort_by_time_ = g_key_file_get_boolean(values.get(), "files", "sort_by_time", nullptr);
     std::unique_ptr<gchar, decltype(&g_free)> directory(
         g_key_file_get_string(values.get(), "files", "directory", nullptr), g_free);
@@ -477,7 +590,8 @@ void App::save_preferences() {
     if (recovery_.empty()) return;
     try {
         std::unique_ptr<GKeyFile, decltype(&g_key_file_free)> values(g_key_file_new(), g_key_file_free);
-        g_key_file_set_integer(values.get(), "view", "font_size", options_.pixels);
+        if (previous_font_size_)
+            g_key_file_set_integer(values.get(), "view", "font_size", *previous_font_size_);
         g_key_file_set_boolean(values.get(), "files", "sort_by_time", sort_by_time_);
         if (!directory_.empty() && valid_text(directory_.native()))
             g_key_file_set_string(values.get(), "files", "directory", directory_.c_str());
@@ -589,6 +703,9 @@ void App::complete_save() {
 }
 
 void App::insert(const std::string& value) {
+#ifdef TXEDIT_AI
+    if (chat_picker_ && !on_prompt_) return;
+#endif
     if (on_prompt_) {
         if (value.find('\n') == std::string::npos && prompt_text_.size() + value.size() <= 4096)
             prompt_text_ += value;
@@ -621,31 +738,36 @@ void App::search(size_t from) {
     }
     document_.anchor = position;
     move_cursor(position + query_.size(), true);
-    show_message("Match   Ctrl+G next");
+    show_message("Match   " + key_label(Command::FindNext) + " next");
 }
 
 void App::edit_key(const SDL_KeyboardEvent& event, const std::string& typed) {
     const auto symbol = event.keysym.sym;
     const bool ctrl = event.keysym.mod & KMOD_CTRL;
     const bool shift = event.keysym.mod & KMOD_SHIFT;
+    const auto command = options_.bindings.match(event.keysym, options_.terminal, terminal_input());
+    if (command == Command::AI) {
 #ifdef TXEDIT_AI
-    if (chat_key(symbol, ctrl, shift)) return;
+        open_chat_picker();
 #else
-    if (symbol == SDLK_F8) {
         show_message("This build has AI disabled");
+#endif
         return;
     }
+#ifdef TXEDIT_AI
+    if (chat_key(symbol, ctrl, shift)) return;
+    if (chat_focused_) return;
 #endif
-    if (symbol == SDLK_F12 || (ctrl && symbol == SDLK_q)) {
+    if (command == Command::Quit) {
         leave_document([this] { clear_recovery(); running_ = false; });
-    } else if (symbol == SDLK_F3 || (ctrl && symbol == SDLK_s) ||
-               (options_.terminal && symbol == SDLK_F4)) {
-        save((ctrl && shift) || symbol == SDLK_F4 ? fs::path{} : path_);
-    } else if (symbol == SDLK_F2) {
-        browse(directory_.empty() ? working_directory() : directory_);
-    } else if (symbol == SDLK_F1) {
-        show_message("Ctrl+S Save  Ctrl+Shift+S Save as  Ctrl+C/X/V  Ctrl+Z/Y  Ctrl+G Next");
-    } else if (symbol == SDLK_F7 && !options_.terminal) {
+    } else if (command == Command::Save || command == Command::SaveAs) {
+        save(command == Command::SaveAs ? fs::path{} : path_);
+    } else if (command == Command::Files) {
+        browse(directory_.empty() ? (path_.empty() ? fs::current_path() : path_.parent_path()) : directory_);
+    } else if (command == Command::Help) {
+        show_message(key_hints({Command::Save, Command::SaveAs, Command::Copy, Command::Cut,
+                                Command::Paste, Command::Undo, Command::Redo, Command::FindNext}, true));
+    } else if (command == Command::Font) {
         prompt("Font size (16-40): ", [this](const std::string& value) {
             size_t end = 0;
             const auto size = std::stoi(value, &end);
@@ -654,8 +776,17 @@ void App::edit_key(const SDL_KeyboardEvent& event, const std::string& typed) {
             display_->set_pixels(size);
             options_.pixels = size;
             keep_cursor_visible_ = true;
+            if (!options_.probe && !options_.smoke) {
+                try {
+                    Config config;
+                    config.set("view", "font_size", std::to_string(size));
+                    config.save();
+                } catch (const std::exception& error) {
+                    show_message(std::string("Font size changed for this session. ") + error.what());
+                }
+            }
         }, std::to_string(options_.pixels));
-    } else if (symbol == SDLK_F11 && vt_ && !options_.terminal) {
+    } else if (command == Command::VT && vt_) {
         if (options_.sysctrl_vt) {
             vt_stat current{};
             if (options_.sysctrl_vt == vt_ || ioctl(STDIN_FILENO, VT_GETSTATE, &current) < 0 ||
@@ -671,12 +802,12 @@ void App::edit_key(const SDL_KeyboardEvent& event, const std::string& typed) {
         } else {
             pause_display();
         }
-    } else if (symbol == SDLK_F5 || (ctrl && symbol == SDLK_f)) {
+    } else if (command == Command::Find) {
         prompt("Find: ", [this](std::string value) {
             query_ = std::move(value);
             search(document_.cursor);
         });
-    } else if (symbol == SDLK_F6) {
+    } else if (command == Command::Replace) {
         prompt("Find to replace: ", [this](std::string term) {
             if (term.empty()) return;
             prompt("Replace with: ", [this, term](const std::string& replacement) {
@@ -690,13 +821,13 @@ void App::edit_key(const SDL_KeyboardEvent& event, const std::string& typed) {
                 }
             });
         });
-    } else if (ctrl && symbol == SDLK_g) {
+    } else if (command == Command::FindNext) {
         search(document_.cursor);
-    } else if (ctrl && (symbol == SDLK_z || symbol == SDLK_y)) {
-        if ((symbol == SDLK_z && shift) || symbol == SDLK_y) document_.redo();
+    } else if (command == Command::Undo || command == Command::Redo) {
+        if (command == Command::Redo) document_.redo();
         else document_.undo();
-    } else if (ctrl && (symbol == SDLK_c || symbol == SDLK_x || symbol == SDLK_a)) {
-        if (symbol == SDLK_a) {
+    } else if (command == Command::Copy || command == Command::Cut || command == Command::SelectAll) {
+        if (command == Command::SelectAll) {
             document_.anchor = 0;
             move_cursor(document_.size(), true);
         } else {
@@ -704,10 +835,10 @@ void App::edit_key(const SDL_KeyboardEvent& event, const std::string& typed) {
             const auto right = std::max(document_.cursor, document_.anchor);
             if (left != right) {
                 clipboard_ = document_.slice(left, right - left);
-                if (symbol == SDLK_x) insert("");
+                if (command == Command::Cut) insert("");
             }
         }
-    } else if (ctrl && symbol == SDLK_v) {
+    } else if (command == Command::Paste) {
         if (!clipboard_.empty()) insert(clipboard_);
     } else if (symbol == SDLK_RETURN || symbol == SDLK_KP_ENTER || symbol == SDLK_TAB) {
         insert(symbol == SDLK_TAB ? "\t" : "\n");
@@ -846,7 +977,9 @@ void App::render_browser(int y, int bottom) {
 void App::browser_key(const SDL_Keysym& keysym) {
     const auto key = keysym.sym;
     const bool save_shortcut = key == SDLK_s && (keysym.mod & KMOD_CTRL);
-    if (key == SDLK_ESCAPE || key == SDLK_F2) {
+    if (options_.bindings.match(keysym, options_.terminal, terminal_input()) == Command::Quit) {
+        leave_document([this] { clear_recovery(); running_ = false; });
+    } else if (key == SDLK_ESCAPE || key == SDLK_F2) {
         browser_ = false;
     } else if (key == SDLK_F8 || save_shortcut) {
         save(key == SDLK_F8 || (keysym.mod & KMOD_SHIFT) ? fs::path{} : path_);
@@ -926,9 +1059,15 @@ void App::key(const SDL_KeyboardEvent& event, const std::string& console_text) {
     const bool half_full = options_.rgb565 && event.keysym.scancode == SDL_SCANCODE_LANG5;
     const bool toggle_shortcut = options_.rgb565 && symbol == SDLK_k &&
                                  (event.keysym.mod & KMOD_CTRL);
+#ifdef TXEDIT_AI
+    if (chat_focus_key(event)) return;
+    const bool list_open = browser_ || chat_picker_;
+#else
+    const bool list_open = browser_;
+#endif
     if (half_full || (toggle_shortcut && ime_)) {
         if (ime_ && event.type == SDL_KEYDOWN && !event.repeat &&
-            (!browser_ || on_prompt_) && !on_confirm_) show_message(ime_->toggle());
+            (!list_open || on_prompt_) && !on_confirm_) show_message(ime_->toggle());
         return;
     }
     if (options_.rgb565 && event.type == SDL_KEYDOWN &&
@@ -944,7 +1083,7 @@ void App::key(const SDL_KeyboardEvent& event, const std::string& console_text) {
         }
         return;
     }
-    if (ime_ && ime_->available() && (!browser_ || on_prompt_) && !on_confirm_) {
+    if (ime_ && ime_->available() && (!list_open || on_prompt_) && !on_confirm_) {
         const bool handled = ime_->key(event, typed);
         if (options_.rgb565 && !display_->physical_keys() && event.type == SDL_KEYDOWN) {
             auto release = event;
@@ -979,6 +1118,8 @@ void App::key(const SDL_KeyboardEvent& event, const std::string& console_text) {
             auto handler = std::move(on_prompt_);
             on_prompt_ = {};
             handler(std::move(prompt_text_));
+        } else if (symbol == SDLK_u && (event.keysym.mod & KMOD_CTRL)) {
+            prompt_text_.clear();
         } else if (symbol == SDLK_BACKSPACE && !prompt_text_.empty()) {
             const auto stops = graphemes(prompt_text_);
             prompt_text_.resize(stops[stops.size() - 2]);
@@ -987,109 +1128,366 @@ void App::key(const SDL_KeyboardEvent& event, const std::string& console_text) {
         }
         return;
     }
+#ifdef TXEDIT_AI
+    if (chat_picker_) chat_picker_key(event.keysym);
+    else
+#endif
     if (browser_) browser_key(event.keysym);
     else edit_key(event, typed);
     keep_cursor_visible_ = true;
 }
 
 #ifdef TXEDIT_AI
-void App::toggle_chat() {
-    if (!chat_ && !chat_visible_) {
-        const auto config = config_path();
-        std::unique_ptr<GKeyFile, decltype(&g_key_file_free)>
-            keys(g_key_file_new(), g_key_file_free);
-        if (!g_key_file_load_from_file(keys.get(), config.c_str(), G_KEY_FILE_NONE, nullptr) ||
-            !g_key_file_get_boolean(keys.get(), "ai", "enabled", nullptr)) {
-            show_message("AI is disabled. Run txedit --setup to enable it.");
-            return;
-        }
-        auto setting = [&](const char* name) {
-            std::unique_ptr<gchar, decltype(&g_free)> value(
-                g_key_file_get_string(keys.get(), "ai", name, nullptr), g_free);
-            return std::string(value ? value.get() : "");
-        };
-        ChatSettings settings;
-        settings.base_url = setting("base_url");
-        settings.model = setting("model");
-        settings.system = setting("system_prompt");
-        const auto key_name = setting("api_key_env");
-        if (!key_name.empty()) settings.key_env = key_name;
-        const auto timeout = g_key_file_get_integer(keys.get(), "ai", "timeout", nullptr);
-        if (timeout > 0) settings.timeout = std::min(timeout, 600);
-        if (recovery_.empty()) {
-            show_message("AI is unavailable in probe mode");
-            return;
-        }
-        chat_ = std::make_unique<Chat>(std::move(settings), recovery_.parent_path() / "chat.json");
+void App::open_chat_picker(const fs::path& selected) {
+    if (!options_.chat) {
+        show_message("AI is disabled. Run txedit --config to enable it.");
+        return;
     }
-    chat_visible_ = !chat_visible_;
+    const auto& settings = *options_.chat;
+    if (!valid_api_url(settings.base_url) || !valid_env_name(settings.key_env))
+        throw std::runtime_error("Check the API base URL and key variable in txedit --config");
+    if (recovery_.empty()) {
+        show_message("AI is unavailable in probe mode");
+        return;
+    }
+    if (chat_ && chat_->busy()) {
+        show_message("Wait for the chat to finish, or press Esc to cancel");
+        return;
+    }
+    if (chat_) chat_->flush();
+    const auto choice = !selected.empty() ? selected : chat_ ? chat_->path() : fs::path{};
+    chat_entries_ = list_chats(recovery_.parent_path(), settings.model);
+    const auto found = std::find_if(chat_entries_.begin(), chat_entries_.end(),
+        [&](const auto& entry) { return entry.path == choice; });
+    chat_selected_ = found == chat_entries_.end() ? 0 : found - chat_entries_.begin();
+    chat_list_top_ = 0;
+    chat_picker_ = true;
+    chat_focused_ = false;
+    chat_marking_ = false;
+    if (ime_) ime_->reset();
+    message_.clear();
+}
+
+void App::render_chat_picker(int y, int bottom) {
+    auto& screen = *display_;
+    const int height = screen.line_height();
+    const int width = screen.width();
+    if (chat_entries_.empty()) {
+        screen.text(margin(), y, "No saved chats. F9 creates one.", muted);
+        return;
+    }
+    const int model_x = width * 3 / 5;
+    screen.text(margin(), y, "Name", muted);
+    screen.text(model_x + margin(), y, "Model", muted);
+    const size_t rows = std::max(1, (bottom - y) / height - 1);
+    if (chat_selected_ < chat_list_top_) chat_list_top_ = chat_selected_;
+    if (chat_selected_ >= chat_list_top_ + rows) chat_list_top_ = chat_selected_ - rows + 1;
+    const SDL_Rect names{0, y + height, model_x, std::max(0, bottom - y - height)};
+    for (size_t i = chat_list_top_; i < chat_entries_.size() && i < chat_list_top_ + rows; ++i) {
+        const int row_y = y + (static_cast<int>(i - chat_list_top_) + 1) * height;
+        if (row_y + height > bottom) break;
+        if (i == chat_selected_) screen.rectangle(0, row_y, width, height, highlight);
+        screen.clip(&names);
+        screen.text(margin(), row_y, chat_entries_[i].name, ink);
+        screen.clip(nullptr);
+        screen.text(model_x + margin(), row_y, chat_entries_[i].model, muted);
+    }
+}
+
+void App::open_chat(const fs::path& path, const std::string& name) {
+    if (!chat_ || chat_->path() != path)
+        chat_ = std::make_unique<Chat>(*options_.chat, path, name);
+    attachment_.clear();
+    review_attachment_ = false;
+    reset_chat_view();
+    chat_picker_ = false;
+    chat_visible_ = true;
+    chat_focused_ = false;
     keep_cursor_visible_ = true;
+    message_.clear();
+}
+
+void App::prompt_new_chat() {
+    prompt("New chat name: ", [this](const std::string& name) {
+        if (!name.empty()) open_chat(new_chat_path(), name);
+    }, "New chat");
+}
+
+void App::chat_picker_key(const SDL_Keysym& keysym) {
+    const auto key = keysym.sym;
+    if (key == SDLK_ESCAPE || options_.bindings.match(keysym, options_.terminal, terminal_input()) == Command::AI) {
+        chat_picker_ = false;
+    } else if (key == SDLK_F9) {
+        prompt_new_chat();
+    } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+        if (chat_entries_.empty()) prompt_new_chat();
+        else open_chat(chat_entries_[chat_selected_].path);
+    } else if (!chat_entries_.empty()) {
+        const auto page = static_cast<size_t>(std::max(1, static_cast<int>(rows()) - 1));
+        if (key == SDLK_UP || key == SDLK_PAGEUP) {
+            chat_selected_ -= std::min(chat_selected_, key == SDLK_UP ? size_t(1) : page);
+        } else if (key == SDLK_DOWN || key == SDLK_PAGEDOWN) {
+            chat_selected_ += std::min(chat_entries_.size() - 1 - chat_selected_, key == SDLK_DOWN ? size_t(1) : page);
+        } else if (key == SDLK_F2) {
+            const auto entry = chat_entries_[chat_selected_];
+            prompt("Rename chat: ", [this, path = entry.path](const std::string& name) {
+                if (name.empty()) return;
+                if (chat_ && chat_->path() == path) chat_->rename(name);
+                else rename_chat(path, name);
+                open_chat_picker(path);
+                show_message("Chat renamed");
+            }, entry.name);
+        }
+    }
+}
+
+void App::reset_chat_view() {
+    chat_top_ = chat_cursor_ = chat_anchor_ = 0;
+    chat_marking_ = false;
+    chat_text_changed_ = true;
+    chat_follow_ = !review_attachment_;
+}
+
+size_t App::chat_page_rows() const {
+    return std::max(1, display_->height() / display_->line_height() - 7);
+}
+
+size_t App::chat_row_at(size_t position) const {
+    const auto after = std::upper_bound(chat_rows_.begin(), chat_rows_.end(), position,
+        [](size_t value, const ChatRow& row) { return value < row.begin; });
+    return static_cast<size_t>(after - chat_rows_.begin() - 1);
+}
+
+void App::update_chat_layout() {
+    const int width = std::max(1, display_->width() - editor_width() - 2 * margin());
+    const int height = display_->line_height();
+    const bool same_size = width == chat_layout_width_ && height == chat_layout_height_;
+    size_t start = 0;
+    bool reflow = !same_size;
+    if (chat_text_changed_) {
+        auto text = review_attachment_ ? attachment_ : chat_->transcript();
+        chat_text_changed_ = false;
+        if (text != chat_text_) {
+            const bool appending = text.compare(0, chat_text_.size(), chat_text_) == 0;
+            if (same_size && appending && !chat_rows_.empty()) {
+                // Only the last wrapped row can change as the stream appends.
+                start = chat_rows_.back().begin;
+                chat_rows_.pop_back();
+            } else if (!appending) {
+                chat_top_ = chat_cursor_ = chat_anchor_ = 0;
+                chat_marking_ = false;
+            }
+            chat_text_ = std::move(text);
+            reflow = true;
+        }
+    }
+    if (reflow) {
+        if (start == 0) chat_rows_.clear();
+        chat_layout_width_ = width;
+        chat_layout_height_ = height;
+        const std::string_view text(chat_text_);
+        for (;;) {
+            const auto newline = text.find('\n', start);
+            const auto line = text.substr(start, newline == std::string_view::npos ? newline : newline - start);
+            const auto stops = graphemes(line);
+            size_t first = 0;
+            int used = 0;
+            for (size_t i = 1; i < stops.size(); ++i) {
+                const int advance = display_->measure(line.substr(stops[i - 1], stops[i] - stops[i - 1]));
+                if (used + advance > width && i - 1 > first) {
+                    chat_rows_.push_back({start + stops[first], start + stops[i - 1]});
+                    first = i - 1;
+                    used = 0;
+                }
+                used += advance;
+            }
+            chat_rows_.push_back({start + stops[first], start + line.size()});
+            if (newline == std::string_view::npos) break;
+            start = newline + 1;
+        }
+    }
+    const auto limit = chat_rows_.size() - std::min(chat_rows_.size(), chat_page_rows());
+    chat_top_ = chat_follow_ ? limit : std::min(chat_top_, limit);
+}
+
+void App::scroll_chat(int rows) {
+    update_chat_layout();
+    const auto limit = chat_rows_.size() - std::min(chat_rows_.size(), chat_page_rows());
+    chat_follow_ = false;
+    if (rows < 0) chat_top_ -= std::min(chat_top_, static_cast<size_t>(-rows));
+    else chat_top_ += std::min(limit - chat_top_, static_cast<size_t>(rows));
+}
+
+void App::move_chat_cursor(SDL_Keycode key, bool select) {
+    chat_follow_ = false;
+    const std::string_view text(chat_text_);
+    const auto current = chat_row_at(chat_cursor_);
+    const auto& row = chat_rows_[current];
+    size_t destination = chat_cursor_;
+    if (key == SDLK_HOME || key == SDLK_END) {
+        destination = key == SDLK_HOME ? 0 : text.size();
+    } else if (key == SDLK_LEFT || key == SDLK_RIGHT) {
+        const bool left = key == SDLK_LEFT;
+        if (left && chat_cursor_ == row.begin && current > 0 && chat_rows_[current - 1].end < row.begin) {
+            destination = chat_rows_[current - 1].end;
+        } else if (!left && chat_cursor_ == row.end && current + 1 < chat_rows_.size()) {
+            destination = chat_rows_[current + 1].begin;
+        } else {
+            const auto& segment = left && chat_cursor_ == row.begin && current > 0 ? chat_rows_[current - 1] : row;
+            const auto stops = graphemes(text.substr(segment.begin, segment.end - segment.begin));
+            const auto offset = chat_cursor_ - segment.begin;
+            if (left) {
+                const auto stop = std::lower_bound(stops.begin(), stops.end(), offset);
+                if (stop != stops.begin()) destination = segment.begin + *(stop - 1);
+            } else {
+                const auto stop = std::upper_bound(stops.begin(), stops.end(), offset);
+                if (stop != stops.end()) destination = segment.begin + *stop;
+            }
+        }
+    } else {
+        const bool up = key == SDLK_UP || key == SDLK_PAGEUP;
+        const size_t step = key == SDLK_PAGEUP || key == SDLK_PAGEDOWN ? chat_page_rows() : 1;
+        const size_t target = up ? current - std::min(current, step) :
+            current + std::min(chat_rows_.size() - 1 - current, step);
+        if (target != current) {
+            const auto next = chat_rows_[target];
+            const int column = display_->measure(text.substr(row.begin, chat_cursor_ - row.begin));
+            const auto line = text.substr(next.begin, next.end - next.begin);
+            const auto stops = graphemes(line);
+            auto stop = stops.begin();
+            int width = 0;
+            while (stop + 1 != stops.end()) {
+                const auto advance = display_->measure(line.substr(*stop, *(stop + 1) - *stop));
+                if (width + advance > column ||
+                    (stop + 2 == stops.end() && target + 1 < chat_rows_.size() &&
+                     next.end == chat_rows_[target + 1].begin)) break;
+                width += advance;
+                ++stop;
+            }
+            destination = next.begin + *stop;
+        }
+    }
+    chat_cursor_ = destination;
+    if (!select) chat_anchor_ = chat_cursor_;
+    if (key == SDLK_PAGEUP || key == SDLK_PAGEDOWN) {
+        const int page = static_cast<int>(chat_page_rows());
+        scroll_chat(key == SDLK_PAGEUP ? -page : page);
+    }
+    const auto target = chat_row_at(destination);
+    if (target < chat_top_) chat_top_ = target;
+    else if (target >= chat_top_ + chat_page_rows()) chat_top_ = target - chat_page_rows() + 1;
+}
+
+bool App::chat_focus_key(const SDL_KeyboardEvent& event) {
+    if (!chat_visible_ || !chat_ || chat_picker_ || browser_ || on_prompt_ || on_confirm_) return false;
+    const auto key = event.keysym.sym;
+    const auto mod = event.keysym.mod;
+    if (mod & (KMOD_ALT | KMOD_GUI)) return false;
+    if (key == SDLK_TAB && !(mod & KMOD_CTRL) &&
+        (chat_focused_ || !ime_ || (ime_->preedit.empty() && ime_->candidates.empty()))) {
+        if (event.type == SDL_KEYDOWN && !event.repeat) {
+            chat_focused_ = !chat_focused_;
+            chat_marking_ = false;
+            if (chat_focused_) {
+                update_chat_layout();
+                chat_follow_ = false;
+                const auto row = chat_row_at(chat_cursor_);
+                if (row < chat_top_ || row >= chat_top_ + chat_page_rows())
+                    chat_cursor_ = chat_anchor_ = chat_rows_[chat_top_].begin;
+            }
+            redraw_ = true;
+        }
+        return true;
+    }
+    if (!chat_focused_) return false;
+    if (event.type != SDL_KEYDOWN) return true;
+    redraw_ = true;
+    update_chat_layout();
+    if ((mod & KMOD_CTRL) && key == SDLK_c) {
+        const auto from = std::min(chat_cursor_, chat_anchor_);
+        const auto to = std::max(chat_cursor_, chat_anchor_);
+        if (from == to) show_message("Select chat text to copy");
+        else {
+            clipboard_ = chat_text_.substr(from, to - from);
+            chat_marking_ = false;
+            show_message("Chat selection copied");
+        }
+    } else if (key == SDLK_SPACE && !(mod & KMOD_CTRL)) {
+        if (!event.repeat) {
+            chat_marking_ = !chat_marking_;
+            if (chat_marking_) chat_anchor_ = chat_cursor_;
+        }
+    } else if (key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_UP || key == SDLK_DOWN ||
+               key == SDLK_PAGEUP || key == SDLK_PAGEDOWN || key == SDLK_HOME || key == SDLK_END) {
+        move_chat_cursor(key, chat_marking_ || (mod & KMOD_SHIFT));
+    } else if (key == SDLK_ESCAPE && !chat_->busy() && !review_attachment_) {
+        chat_focused_ = false;
+        chat_marking_ = false;
+    } else {
+        edit_key(event, {});
+    }
+    return true;
 }
 
 void App::render_chat(int y, int bottom) {
     auto& screen = *display_;
+    update_chat_layout();
     const auto start_x = editor_width();
     const auto height = screen.line_height();
+    const auto x = start_x + margin();
     const SDL_Rect area{start_x, y, screen.width() - start_x, bottom - y};
     screen.clip(&area);
-    screen.rectangle(area.x, area.y, area.w, area.h, panel);
-    const auto focus = review_attachment_ ? "Attachment preview" : "AI chat   " + chat_->status();
-    screen.text(start_x + margin(), y, focus, accent);
-    screen.text(start_x + margin(), y + height,
-                options_.terminal ? "F7 Ask   Ctrl+T Attach" : "Ctrl+Enter Ask   Ctrl+T Attach", muted);
-    screen.text(start_x + margin(), y + 2 * height, "F4 Insert  F9 New  F10 Load", muted);
-    const auto response = review_attachment_ ? attachment_ : chat_->answer();
-    size_t offset = 0;
-    size_t row = 0;
+    // Keep reverse video available for the selected text in ncurses.
+    screen.rectangle(area.x, area.y, area.w, options_.terminal ? 3 * height : area.h, panel);
+    const auto heading = review_attachment_ ? "Attachment preview" : chat_->name() + " | " + chat_->status();
+    screen.text(x, y, heading, accent);
+    if (chat_focused_) {
+        screen.text(x, y + height, "PgUp/Dn Scroll  Tab Editor", muted);
+        screen.text(x, y + 2 * height, chat_marking_ ? "Selecting  Ctrl+C Copy" : "Space Select  Ctrl+C Copy", accent);
+    } else {
+        screen.text(x, y + height,
+                    options_.terminal ? "F7 Ask   Ctrl+T Attach" : "Ctrl+Enter Ask   Ctrl+T Attach", muted);
+        screen.text(x, y + 2 * height, "Tab Read   F4 Insert   Esc Close", muted);
+    }
+    const auto from = std::min(chat_cursor_, chat_anchor_);
+    const auto to = std::max(chat_cursor_, chat_anchor_);
+    const auto caret_row = chat_row_at(chat_cursor_);
+    const std::string_view text(chat_text_);
     int position_y = y + 3 * height;
-    while (offset < response.size() && position_y < bottom) {
-        const auto end = response.find('\n', offset);
-        const auto text = std::string_view(response).substr(offset,
-            end == std::string::npos ? std::string::npos : end - offset);
-        size_t from = 0;
-        if (text.empty() && row++ >= chat_top_) position_y += height;
-        while (from < text.size() && position_y < bottom) {
-            size_t to = from;
-            int used = 0;
-            while (to < text.size()) {
-                const auto next = g_utf8_next_char(text.data() + to) - text.data();
-                used += screen.measure(text.substr(to, next - to));
-                if (used > area.w - 2 * margin() && to > from) break;
-                to = next;
-            }
-            if (row++ >= chat_top_) {
-                screen.text(start_x + margin(), position_y, text.substr(from, to - from), ink);
-                position_y += height;
-            }
-            from = to;
+    for (size_t i = chat_top_; i < chat_rows_.size() && position_y + height <= bottom; ++i, position_y += height) {
+        const auto [begin, end] = chat_rows_[i];
+        const auto line = text.substr(begin, end - begin);
+        if (from < to && from <= end && to > begin) {
+            const auto left = screen.measure(line.substr(0, from > begin ? from - begin : 0));
+            const auto right = screen.measure(line.substr(0, to - begin));
+            screen.rectangle(x + left, position_y, std::max(options_.terminal ? 1 : 3, right - left),
+                             height, highlight);
         }
-        if (end == std::string::npos) break;
-        offset = end + 1;
+        screen.text(x, position_y, line, ink);
+        if (chat_focused_ && i == caret_row) {
+            const auto caret = std::min(area.x + area.w - 1, x + screen.measure(line.substr(0, chat_cursor_ - begin)));
+            if (options_.terminal) screen.caret(caret, position_y);
+            else screen.rectangle(caret, position_y + 4, 2, height - 9, accent);
+        }
     }
     screen.clip(nullptr);
 }
 
 bool App::chat_key(SDL_Keycode symbol, bool ctrl, bool shift) {
-    if (symbol == SDLK_F8) {
-        toggle_chat();
-        return true;
-    }
     if (!chat_visible_ || !chat_) return false;
     if (symbol == SDLK_ESCAPE && chat_->busy()) {
         chat_->cancel();
         show_message("Cancelling…");
     } else if (symbol == SDLK_ESCAPE && review_attachment_) {
         review_attachment_ = false;
-        chat_top_ = 0;
-    } else if (symbol == SDLK_F9 && !chat_->busy()) {
-        chat_->new_chat();
-        attachment_.clear();
-        review_attachment_ = false;
-        chat_top_ = 0;
-    } else if (symbol == SDLK_F10 && !chat_->busy()) {
-        chat_->reopen();
-        review_attachment_ = false;
-        chat_top_ = 0;
+        reset_chat_view();
+    } else if (symbol == SDLK_ESCAPE) {
+        chat_->flush();
+        chat_visible_ = false;
+        chat_focused_ = false;
+    } else if (symbol == SDLK_F9 || symbol == SDLK_F10) {
+        open_chat_picker();
+        if (chat_picker_ && symbol == SDLK_F9) prompt_new_chat();
     } else if (ctrl && symbol == SDLK_t) {
         const auto start = std::min(document_.cursor, document_.anchor);
         const auto count = std::max(document_.cursor, document_.anchor) - start;
@@ -1099,16 +1497,18 @@ bool App::chat_key(SDL_Keycode symbol, bool ctrl, bool shift) {
         }
         attachment_ = document_.slice(start, count);
         review_attachment_ = true;
-        chat_top_ = 0;
-        show_message("Ctrl+PgUp/PgDn to review. Ctrl+Enter composes a message.");
+        reset_chat_view();
+        show_message(options_.terminal ? "Tab to review. F7 composes a message." :
+                                         "Tab to review. Ctrl+Enter composes a message.");
     } else if (ctrl && (symbol == SDLK_PAGEUP || symbol == SDLK_PAGEDOWN)) {
-        const auto step = std::max<size_t>(1, rows() - 3);
-        if (symbol == SDLK_PAGEUP) chat_top_ -= std::min(step, chat_top_);
-        else chat_top_ = std::min<size_t>(chat_top_ + step, chat_->answer().size() + attachment_.size());
+        const auto step = static_cast<int>(chat_page_rows());
+        scroll_chat(symbol == SDLK_PAGEUP ? -step : step);
     } else if (ctrl && shift && symbol == SDLK_c && !chat_->answer().empty()) {
         clipboard_ = chat_->answer();
         show_message("AI answer copied");
     } else if (symbol == SDLK_F4 && !chat_->busy() && !chat_->answer().empty()) {
+        chat_focused_ = false;
+        chat_marking_ = false;
         confirm("Insert AI answer into the document?", [this] { insert(chat_->answer()); });
     } else if (!chat_->busy() && ((options_.terminal && symbol == SDLK_F7) ||
                                  (ctrl && (symbol == SDLK_RETURN || symbol == SDLK_KP_ENTER)))) {
@@ -1119,7 +1519,7 @@ bool App::chat_key(SDL_Keycode symbol, bool ctrl, bool shift) {
                 chat_->send(attached.empty() ? value : value + "\n\n" + attached);
                 attachment_.clear();
                 review_attachment_ = false;
-                chat_top_ = 0;
+                reset_chat_view();
             };
             if (attached.empty()) send();
             else confirm("Send the message and the previewed attachment?", send);
@@ -1229,6 +1629,7 @@ int App::run() {
             throw std::runtime_error("Unable to lock the TXEdit session");
         recovery_ = state / "recovery";
         load_preferences();
+        if (!options_.has_font_size && previous_font_size_) options_.pixels = *previous_font_size_;
     }
     const auto begin = Clock::now();
     const bool use_fcitx = options_.ime && !options_.smoke && !options_.desktop && !options_.terminal;
@@ -1253,7 +1654,7 @@ int App::run() {
         ime_ = std::make_unique<Ime>([this](const std::string& text) { insert(text); });
     if (options_.probe || options_.smoke) {
         document_ = Document("TXEdit DRM / IME probe\n日本語入力の検証。かな漢字変換\n"
-                             "Press F11 to release resources for a VT round trip.");
+                             "Press " + key_label(Command::VT) + " to release resources for a VT round trip.");
         document_.cursor = document_.anchor = document_.size();
     } else if (auto recovered = load_recovery(recovery_)) {
         restore(std::move(*recovered));
@@ -1270,6 +1671,7 @@ int App::run() {
         while (g_main_context_iteration(nullptr, FALSE)) {}
         if (ime_ && ime_->changed) {
             ime_->changed = false;
+            keep_cursor_visible_ = true;
             redraw_ = true;
         }
         if (!message_.empty() && Clock::now() >= message_until_) {
@@ -1278,7 +1680,10 @@ int App::run() {
         }
         complete_save();
 #ifdef TXEDIT_AI
-        if (chat_ && chat_->poll()) redraw_ = true;
+        if (chat_ && chat_->poll()) {
+            chat_text_changed_ = true;
+            redraw_ = true;
+        }
 #endif
         prepare_sleep();
         if (sleeping_) {
@@ -1330,6 +1735,16 @@ int App::run() {
                 leave_document([this] { clear_recovery(); running_ = false; });
             else if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP)
                 key(event.key, typed);
+#ifdef TXEDIT_AI
+            else if (event.type == SDL_TEXTINPUT && chat_focused_ && !browser_ && !on_prompt_ && !on_confirm_) {
+                if (terminal_input() && std::string_view(event.text.text) == " ") {
+                    SDL_KeyboardEvent space{};
+                    space.type = SDL_KEYDOWN;
+                    space.keysym.sym = SDLK_SPACE;
+                    chat_focus_key(space);
+                }
+            }
+#endif
             else if (options_.rgb565 && event.type == SDL_TEXTINPUT) {
                 SDL_KeyboardEvent console_key{};
                 console_key.type = SDL_KEYDOWN;
@@ -1364,15 +1779,21 @@ int main(int argc, char** argv) {
             if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) prepare_fcitx_session(argv);
             return run_setup();
         }
-        Options options;
+        if (argc == 2 && std::string_view(argv[1]) == "--config") return run_config();
         for (int i = 1; i < argc; ++i) {
-            const std::string_view arg = argv[i];
-            if (arg == "--help") {
+            const auto argument = std::string_view(argv[i]);
+            if (argument == "--help" || argument == "--?") {
                 std::cout << "Usage: txedit [--probe | --smoke | --desktop | --terminal] [--cpu | --gles2 | --drm-rgb565] "
                              "[--font PATH] [--no-ime] [--jis | --us] [--sysctrl-vt N] [FILE.txt|FILE.md]\n"
-                             "       txedit --setup\n";
+                             "       txedit --config | --setup | --help\n";
                 return 0;
             }
+            if (argument == "--font" || argument == "--sysctrl-vt") ++i;
+        }
+        Options options;
+        load_config(options);
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg = argv[i];
             if (arg == "--probe") options.probe = true;
             else if (arg == "--smoke") options.smoke = true;
             else if (arg == "--desktop") options.desktop = true;
@@ -1394,7 +1815,7 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("SysCtrl VT must be between 1 and 12");
             }
             else if (!arg.empty() && arg.front() != '-' && options.path.empty()) options.path = argv[i];
-            else throw std::runtime_error("Unknown or incomplete argument");
+            else throw std::runtime_error("Unknown or incomplete argument. See txedit --help.");
         }
 #ifndef TXEDIT_FREETYPE
         if (!options.smoke && !options.desktop && !options.terminal)

@@ -9,7 +9,7 @@ make FONT=diagnostic BUILD=build-ubuntu all test
 ./build-ubuntu/txedit --terminal /tmp/txedit-terminal.txt
 ```
 
-端末モードはncurseswで日本語を含むUTF-8を表示する。SSHから起動する場合も `--terminal` を使う。UTF-8ロケールと日本語を表示できる端末を使う。日本語入力は端末側のIMEで確定する。Ctrl+Sで保存、F4で名前を付けて保存、F2で文書管理、F5で検索、F6で置換、Ctrl+QまたはF12で終了。確認はEnterで実行、Escで取り消す。開発用の `ncursesw` が不足している環境では `libncurses-dev` を追加する。
+端末モードはncurseswで日本語を含むUTF-8を表示する。UTF-8ロケールと日本語を表示できる端末を使う。日本語入力は端末側のIMEで確定する。Ctrl+Sで保存、F4で名前を付けて保存、F2で文書管理、F5で検索、F6で置換、Ctrl+QまたはF12で終了。確認はEnterで実行、Escで取り消す。開発用の `ncursesw` が不足している環境では `libncurses-dev` を追加する。
 
 ## Ubuntu / WSLgで試す
 
@@ -45,6 +45,17 @@ AI をビルド時に外す場合は、別の出力先で `make AI=0 BUILD=build
 
 ```sh
 apt-get -s install --no-install-recommends libsdl2-2.0-0 libglib2.0-0 libxkbcommon0 libdrm2 libncursesw6 libpcre2-8-0 libfreetype6 libcurl4 libjson-c5 fonts-noto-cjk fcitx5 fcitx5-mozc dbus
+```
+
+## Debianパッケージをリリースする
+
+配布するコミットに `vMAJOR.MINOR.PATCH` 形式のタグを付けてGitHubへプッシュする。GitHub Actionsの **Build Debian release** がDebian 12 i386でAI有効版をビルドし、コアテストの成功後に `txedit_<バージョン>_i386.deb` を同じタグのReleaseに添付する。
+
+タグを付ける前に確認するには、Actionsの **Run workflow** を使う。パッケージは実行結果のArtifactsに出力される。ローカルで同じ工程を実行する場合は、次の順に実行する。
+
+```sh
+./tools/build-i386.sh AI=1 BUILD=build-i386-ai -j2
+./tools/package-deb.sh 0.0.0
 ```
 
 ## 実機 PoC
@@ -119,7 +130,7 @@ RGB565版を起動するには、LOOX本体の画面とキーボードでログ�
 - 画面右上の入力方式を確認する。通常は `A`、Mozc選択中は `あ`。半角／全角キー、Ctrl+Space、Ctrl+Kのいずれかで切り替え、`nihongo` を打つ。未確定文字とSpaceでの変換候補を確認する。
 - RGB565モードの既定はJIS配列。US配列の物理キーボードで左上のバッククォートを使う場合は `--us` で起動する。物理キーコードを取得できない環境では端末入力に切り替わり、Ctrl+SpaceまたはCtrl+Kで切り替えられる。
 - F11で画面を解放して戻ったあと、`VT display reacquired` が約4秒で消えることを確認する。保存前などの確認は操作するまで表示する。
-- AI有効ビルドでは、F8でAIペインを開いた状態で変換する。候補一覧が編集ペイン内に収まることを確認する。
+- AI有効ビルドでは、F8でAIペインを開き、編集ペイン右端と下端付近で変換する。未確定文字の入力位置と選択中の候補が見えることを確認する。
 - Enterで確定し、Ctrl+Zで確定した文字列を一度に取り消せることを確認する。Ctrl+Yで戻してCtrl+Sで保存する。
 - 別の文字を入力し、Escで未確定入力を取り消す。F12で終了して、保存したファイルに確定済みの文字列があることを確認する。
 - 接続なしで英数字入力を試す場合は `--no-ime` を指定する。物理コンソールからキー押下を読み取り、機能キーや端末が認識する制御キーをFcitxへ渡す。
@@ -149,9 +160,7 @@ TXEditを起動し、Ctrl+Kを押す。ステータスが `Fcitx: mozc` にな�
 
 ## 編集モード
 
-実機では `./txedit --drm-rgb565 文書.txt` で起動する。F2は文書管理、F3は保存、Ctrl+Shift+S（端末モードではF4）は名前を付けて保存、F5／F6は検索／一件置換。RGB565・デスクトップモードではF7で文字サイズを変更できる。初期実装はUTF-8の `.txt` と `.md`、上限16 MiB、単一文書、LF保存に対応する。クリップボードはアプリ内で共有する。
-
-作業フォルダーを上部に表示する。F2の文書管理画面でフォルダーを移動し、Ctrl+Sで編集中の文書を保存できる。F8で名前を付けて保存する場合と、新規文書の場合は、画面に表示中のフォルダーを基準にファイル名を入力する。同名ファイルへの上書きは確認する。
+`./txedit --jis 文書.txt` で起動する。F2は文書管理、F3は保存、Ctrl+Shift+Sは名前を付けて保存、F5／F6は検索／一件置換、F7は文字サイズ。初期実装はUTF-8の `.txt` と `.md`、上限16 MiB、単一文書、LF保存に対応する。クリップボードはアプリ内で共有する。
 
 原本は明示保存で更新する。未保存の変更がある場合は `${XDG_STATE_HOME:-$HOME/.local/state}/txedit/` に復旧データを保存し、次回起動時に復元する。フォントサイズ、最後に開いたディレクトリ、並べ替え、最近開いた文書も同じディレクトリに記録する。
 
@@ -169,7 +178,11 @@ system_prompt=文章作成を支援してください。
 timeout=120
 ```
 
-編集画面でF8を押してペインを開き、Ctrl+Enter（端末モードではF7）で入力する。Ctrl+Tで選択範囲をプレビューし、Ctrl+PgUp／PgDnでスクロールする。添付付きの送信には確認が出る。送信時は同じ会話の履歴をAPIへ渡す。Escで生成を中断する。F4で回答の挿入を確認し、Ctrl+Shift+Cで回答をアプリ内クリップボードにコピーする。F9で新しい会話を開始し、F10で保存済みの会話を順に読み込む。
+F8でチャット一覧を開く。Enterで再開、F9で新規作成、F2で名前を変更する。名前、モデル、会話内容はチャットごとのJSONとして `~/.TXEdit` に保存する。ペインを開いた状態ではF8またはF10で一覧に戻る。以前の状態ディレクトリの `chat.json` と `chat-*.json` は取り込み元に残る。
+
+Ctrl+Enter（端末モードではF7）で入力する。Ctrl+Tで本文の選択範囲をプレビューする。添付付きの送信には確認が出る。送信時は保存済みのモデルと同じ会話の履歴をAPIへ渡す。Escで生成を中断する。F4で回答の挿入を確認し、本文にフォーカスした状態でCtrl+Shift+Cを押すと最新の回答全体をコピーする。
+
+TabでAIペインに移動し、PgUp／PgDnでページを送る。Shiftと矢印キーで範囲を選ぶ。端末が修飾キーを区別できない場合はSpaceで選択を開始し、矢印キーで範囲を広げる。Ctrl+Cで範囲をアプリ内クリップボードにコピーし、Tabで本文に戻ってCtrl+Vで貼り付ける。
 
 ## 検証結果
 

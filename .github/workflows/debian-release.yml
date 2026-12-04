@@ -1,0 +1,70 @@
+name: Build Debian release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debian-release-${{ github.ref }}
+
+jobs:
+  package:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Resolve version
+        id: version
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            version=0.0.0
+          elif [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            version=${GITHUB_REF_NAME#v}
+          else
+            echo 'Release tags must use vMAJOR.MINOR.PATCH.' >&2
+            exit 1
+          fi
+          echo "deb_version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build, test, and package for Debian 12 i386
+        env:
+          DEB_VERSION: ${{ steps.version.outputs.deb_version }}
+        run: |
+          ./tools/build-i386.sh AI=1 BUILD=build-i386-ai -j2
+          ./tools/package-deb.sh "$DEB_VERSION"
+          dpkg-deb --info "build-deb/txedit_${DEB_VERSION}_i386.deb"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: txedit-i386
+          path: build-deb/txedit_*.deb
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push'
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: txedit-i386
+          path: build-deb
+      - name: Publish Debian package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          package="build-deb/txedit_${GITHUB_REF_NAME#v}_i386.deb"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null; then
+            gh release upload "$GITHUB_REF_NAME" "$package" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$package" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          fi

@@ -137,6 +137,8 @@ bool TerminalDisplay::wait_event(SDL_Event& event, int milliseconds) {
         case KEY_ENTER: key = SDLK_RETURN; break;
         case KEY_SLEFT: key = SDLK_LEFT; mod = KMOD_SHIFT; break;
         case KEY_SRIGHT: key = SDLK_RIGHT; mod = KMOD_SHIFT; break;
+        case KEY_SR: key = SDLK_UP; mod = KMOD_SHIFT; break;
+        case KEY_SF: key = SDLK_DOWN; mod = KMOD_SHIFT; break;
         }
     } else {
         switch (value) {
